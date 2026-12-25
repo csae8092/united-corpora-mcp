@@ -1,8 +1,10 @@
 import os
+from typing import Annotated
 
 import typesense
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import Field
 
 mcp = FastMCP("United Corpora")
 
@@ -28,18 +30,47 @@ client = typesense.Client(
 COLLECTION = "united_corpora"
 MAX_FACET_VALUES = 250  # also the maximum page size Typesense allows
 
+Limit = Annotated[
+    int,
+    Field(description="Number of results to return; values above 50 count as 50."),
+]
+
 
 @mcp.tool
 def search_documents(
-    query: str,
-    project_id: str | None = None,
-    language: str | None = None,
-    limit: int = 10,
+    query: Annotated[
+        str,
+        Field(
+            description="Words, names or a phrase to look for, preferably in "
+            "the language of the documents (mostly German)."
+        ),
+    ],
+    project_id: Annotated[
+        str | None,
+        Field(
+            description="Only search this project, e.g. 'schnitzlerbriefe'. "
+            "Must be an exact `project_id` from `get_facet_values`, not a title."
+        ),
+    ] = None,
+    language: Annotated[
+        str | None,
+        Field(
+            description="Only search documents in this language, e.g. 'deu'. "
+            "Must be an exact `doc_lang` from `get_facet_values`."
+        ),
+    ] = None,
+    limit: Limit = 10,
 ) -> dict:
-    """Search corpus documents using hybrid full-text and semantic search.
+    """Search the corpora by keyword and meaning combined.
 
-    Optionally restrict results to a project or document language.
-    Get the valid `project_id` and `language` values from `get_facet_values`.
+    This is the default search tool, and the only one that can be restricted
+    to a project or language. Call `get_facet_values` first to get valid
+    filter values.
+
+    Each result is a passage of a longer text, not the whole text. Matches are
+    in `hits`, each with a `document` containing `doc_text`, `doc_title`,
+    `project_title` and `doc_url`, the link to cite as the source. `found` is
+    the total number of matches.
     """
 
     filters = []
@@ -66,10 +97,26 @@ def search_documents(
 
 @mcp.tool
 def search_similar_documents(
-    query: str,
-    limit: int = 10,
+    query: Annotated[
+        str,
+        Field(
+            description="A sentence, question or text passage describing the "
+            "content to find."
+        ),
+    ],
+    limit: Limit = 10,
 ) -> dict:
-    """Find documents semantically similar to a natural-language query."""
+    """Find passages with a similar meaning, even if they share no words.
+
+    Use this for themes, paraphrases or queries in another language than the
+    documents. For names, exact terms, or to filter by project or language,
+    use `search_documents` instead.
+
+    Always returns the closest passages, even if none is really relevant, so
+    check `doc_text` before relying on a result. Results have the same
+    structure as those of `search_documents`, but `found` depends on `limit`
+    and does not say how common a topic is.
+    """
 
     params = {
         "q": query,
@@ -83,11 +130,27 @@ def search_similar_documents(
 
 
 @mcp.tool
-def get_document(doc_id: str, project_id: str | None = None) -> dict:
-    """Retrieve a corpus document by the `doc_id` or `id` of a search result.
+def get_document(
+    doc_id: Annotated[
+        str,
+        Field(
+            description="The `id` or `doc_id` of a search result, e.g. "
+            "'schnitzlertagebuch__entry__1913-09-21__00003' or "
+            "'entry__1913-09-21__00003'. Prefer `id`, which is always unique."
+        ),
+    ],
+    project_id: Annotated[
+        str | None,
+        Field(
+            description="The project the document belongs to. Only needed if "
+            "a `doc_id` occurs in more than one project."
+        ),
+    ] = None,
+) -> dict:
+    """Retrieve one passage and its metadata by the ID from a search result.
 
-    A `doc_id` may occur in more than one project; pass `project_id` as well
-    to say which one is meant. An `id` is always unique.
+    Use this to look up a known ID, not to search. It returns a single passage
+    of a longer text; the whole text is available at its `doc_url`.
     """
 
     # Backticks quote the value, so special characters are matched literally.
@@ -120,9 +183,20 @@ def get_document(doc_id: str, project_id: str | None = None) -> dict:
 
 @mcp.tool
 def get_search_facets(
-    query: str = "*",
+    query: Annotated[
+        str,
+        Field(description="Keywords to count matches for; '*' counts everything."),
+    ] = "*",
 ) -> dict:
-    """Retrieve available project and language facets."""
+    """Count the passages matching a query, per project and per language.
+
+    Use this to see where a topic occurs before searching in detail. The
+    counts are in `facet_counts`; no passages are returned. It matches keywords
+    only, so totals can differ from `search_documents`.
+
+    It returns project titles, not IDs. To get valid filter values, use
+    `get_facet_values` instead.
+    """
 
     params = {
         "q": query,
@@ -137,12 +211,15 @@ def get_search_facets(
 
 @mcp.tool
 def get_facet_values() -> dict:
-    """List all valid values for project_id, project_title and doc_lang.
+    """List all projects and languages that can be used as search filters.
 
-    Call this before filtering a search, and copy the values exactly:
-    pass a `project_id` from `projects` as `project_id`, and a `doc_lang` from
-    `languages` as `language` to `search_documents`. `count` is the number of
-    documents. Use `project_title` to work out which project a user means.
+    Call this before filtering with `search_documents`, or when the user asks
+    which projects or languages are available. Use `project_title` to work out
+    which project a user means, then copy the values exactly: `project_id` goes
+    into `project_id`, `doc_lang` into `language`.
+
+    `count` is the number of passages in the whole collection. For counts for
+    a specific query, use `get_search_facets`.
     """
 
     documents = client.collections[COLLECTION].documents
@@ -194,6 +271,35 @@ def get_facet_values() -> dict:
     return {
         "projects": sorted(projects, key=lambda p: p["count"], reverse=True),
         "languages": languages,
+    }
+
+
+@mcp.tool
+def get_collection_schema() -> dict:
+    """Describe the data structure of the collection: its fields and size.
+
+    Use this for questions about how the data is organised; it is not needed
+    for searching. Shows each field's name and type, and whether it supports
+    faceting (`facet`) or sorting (`sort`). `embedded_from` lists the source
+    fields of an automatically generated embedding. `num_documents` counts
+    passages.
+
+    For the values that can be used in filters, call `get_facet_values`.
+    """
+
+    schema = client.collections[COLLECTION].retrieve()
+
+    fields = []
+    for field in schema["fields"]:
+        info = {key: field[key] for key in ("name", "type", "facet", "sort", "optional")}
+        if "embed" in field:
+            info["embedded_from"] = field["embed"]["from"]
+        fields.append(info)
+
+    return {
+        "name": schema["name"],
+        "num_documents": schema["num_documents"],
+        "fields": fields,
     }
 
 
