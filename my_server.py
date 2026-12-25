@@ -2,38 +2,11 @@ import os
 
 import typesense
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 
 mcp = FastMCP("United Corpora")
 
-current_schema = {
-    "name": "united_corpora",
-    "enable_nested_fields": False,
-    "metadata": {
-        "owners": ["Peter Andorfer"],
-        "description": "Used by https://github.com/acdh-oeaw/noske-fcs",
-        "service_ids": [24979],
-    },
-    "fields": [
-        {"name": "project_id", "type": "string", "sort": True},
-        {"name": "project_title", "type": "string", "sort": True, "facet": True},
-        {"name": "project_url", "type": "string", "sort": True},
-        {"name": "doc_id", "type": "string", "sort": True},
-        {"name": "doc_url", "type": "string", "sort": True},
-        {"name": "doc_title", "type": "string", "sort": True, "facet": True},
-        {"name": "doc_lang", "type": "string", "facet": True},
-        {"name": "doc_text", "type": "string"},
-        {
-            "name": "embedding",
-            "type": "float[]",
-            "embed": {
-                "from": ["doc_text"],
-                "model_config": {"model_name": "ts/multilingual-e5-base"},
-            },
-        },
-    ],
-}
-
-TYPESENSE_API_KEY = "yyUB33chBqZDfJzNvcUTFueU3zpH4NW0"  # search only
+TYPESENSE_API_KEY = "Ltg49B7PV9efxjhxKYf8ILBufUeoDwER"  # search only
 TYPESENSE_TIMEOUT = "120" 
 TYPESENSE_HOST = "localhost"
 TYPESENSE_PORT = "8108"
@@ -110,10 +83,39 @@ def search_similar_documents(
 
 
 @mcp.tool
-def get_document(doc_id: str) -> dict:
-    """Retrieve a complete corpus document by its Typesense document ID."""
+def get_document(doc_id: str, project_id: str | None = None) -> dict:
+    """Retrieve a corpus document by the `doc_id` or `id` of a search result.
 
-    return client.collections[COLLECTION].documents[doc_id].retrieve()
+    A `doc_id` may occur in more than one project; pass `project_id` as well
+    to say which one is meant. An `id` is always unique.
+    """
+
+    # Backticks quote the value, so special characters are matched literally.
+    value = doc_id.replace("`", "")
+    filter_by = f"(id:=`{value}` || doc_id:=`{value}`)"
+
+    if project_id:
+        filter_by += f" && project_id:=`{project_id.replace('`', '')}`"
+
+    result = client.collections[COLLECTION].documents.search(
+        {
+            "q": "*",
+            "query_by": "doc_title",
+            "filter_by": filter_by,
+            "exclude_fields": "embedding",
+            "per_page": 10,
+        }
+    )
+    documents = [hit["document"] for hit in result["hits"]]
+
+    if not documents:
+        raise ToolError(f"No document found with doc_id or id {doc_id!r}.")
+
+    if len(documents) > 1:
+        ids = ", ".join(document["id"] for document in documents)
+        raise ToolError(f"{doc_id!r} is ambiguous, use one of these ids: {ids}")
+
+    return documents[0]
 
 
 @mcp.tool
